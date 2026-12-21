@@ -115,4 +115,4 @@
 ДОДАТОК В. Програмний код
 ==============================================================================
 Повний лістинг прикладів рефакторингу та тестів розміщено у файлі:
-https://github.com/NureVlasenkoAlina/ark-pzpi-24-4-vlasenko-alina/tree/main/Pract2/code-examples-refactoring-methods.js
+https://github.com/NureVlasenkoAlina/pzpi-24-4-vlasenko-alina/tree/main/Pract2/code-examples-refactoring-methods.js
