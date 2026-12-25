@@ -33,9 +33,4 @@ module.exports = [
     ],
     rules: { 'no-magic-numbers': noMagicNumbers }
   },
-  // Скрипт запитів виконується в оболонці mongosh, яка має власні глобальні функції
-  {
-    files: ['scripts/queries.js'],
-    languageOptions: { globals: { db: 'readonly', print: 'readonly', printjson: 'readonly' } }
-  }
 ];
