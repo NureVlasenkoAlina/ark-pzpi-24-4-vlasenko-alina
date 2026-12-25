@@ -1,0 +1,441 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+
+Харківський національний університет радіоелектроніки
+
+Факультет комп’ютерних наук
+
+Кафедра програмної інженерії
+
+ЗВІТ
+
+до лабораторної роботи № 3
+
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+
+на тему «Розробка бізнес-логіки та функцій адміністрування серверної частини»
+
+Виконала:
+
+ст. гр. ПЗПІ-24-4
+
+Власенко Аліна
+
+Перевірив:
+
+асистент кафедри ПІ, доктор філософії
+
+Дашенков Дмитро Сергійович
+
+Харків 2026
+
+1 ЗАВДАННЯ
+
+Розробити та програмно реалізувати бізнес-логіку серверної частини системи HomeHarmony і функції її адміністрування, перевірити роботу серверної частини, побудувати UML-діаграми діяльності та взаємодії.
+
+2 ОПИС ВИКОНАНОЇ РОБОТИ
+
+2.1 Інженерні рішення
+
+Основою є серверна частина з лабораторної роботи № 2. Код поділено на шари, кожен з яких має одну відповідальність:
+
+– src/domain – бізнес-логіка у вигляді функцій, що не залежать від бази даних і HTTP, тому перевіряються модульними тестами;
+
+– src/services – дії, що поєднують бізнес-логіку з базою даних і файлами: аналіз правил, прийняття рішень, журнал, резервні копії, експорт та імпорт, сертифікати, персональні дані;
+
+– src/routes – маршрути API: перевірка прав, читання запиту, формування відповіді;
+
+– src/i18n – тексти повідомлень українською та англійською мовами.
+
+Роль і стан облікового запису читаються з бази даних під час кожного запиту, тому блокування, зміна ролі та видалення діють одразу. Сервер, як і раніше, не зберігає стан сеансів.
+
+2.2 Бізнес-логіка та математичні методи
+
+Розклад правила подається відрізками у хвилинах від початку тижня. Для дня тижня d (1 – понеділок) та часу початку й завершення t межі відрізка обчислюються за формулами (1) і (2). Якщо час завершення не більший за час початку, правило триває до наступного дня, тому додається 1440 хвилин; відрізок, що виходить за межу тижня, ділиться на дві частини.
+
+s = (d − 1) · 1440 + tп          (1)
+
+e = (d − 1) · 1440 + tз          (2)
+
+Два правила можуть діяти одночасно, якщо перетин їхніх відрізків (3) непорожній.
+
+[max(s1, s2); min(e1, e2)),   max(s1, s2) < min(e1, e2)          (3)
+
+Конфлікт (BR-1) виникає, коли правила керують одним пристроєм, вимагають різних дій або різних значень температури, діють в один час, а їхні умови сумісні. Наприклад, умови «температура вище a» та «температура нижче b» одного датчика сумісні лише за a < b.
+
+Переможця визначає пріоритет (4), де C – клас правила (3 – безпека, 2 – комфорт, 1 – економія), R – рівень ролі автора (1 – мешканець, 2 – викладач, 3 – адміністратор), M – ручний пріоритет від 0 до 9. За рівного пріоритету перевагу має новіше правило (BR-3).
+
+W = 100 · C + 10 · R + M          (4)
+
+Правило може спрацьовувати після дії іншого пристрою. Правила утворюють орієнтований граф, дуга A → B означає, що дія правила A є умовою правила B. Циклічні ланцюжки знаходяться обходом графа в глибину: повернення до вершини з поточного шляху означає цикл.
+
+Ліміт потужності контролюється жадібним алгоритмом: активні правила впорядковуються за пріоритетом і вмикають пристрої, доки виконується нерівність (5). Решта правил відкладається. Для тижневого плану межі всіх відрізків упорядковуються, а між сусідніми межами набір активних правил сталий, тому достатньо розглянути кожен такий проміжок один раз.
+
+Σ Pi ≤ Pmax          (5)
+
+Прогноз спожитої за тиждень енергії та її вартості обчислюється за формулами (6) і (7), де Pi – потужність пристрою, Вт; ti – тривалість його роботи за планом, год; T – тариф із налаштувань системи, грн за кВт·год. До прогнозу входять лише правила за часом, оскільки тривалість решти наперед невідома.
+
+E = Σ (Pi · ti) / 1000          (6)
+
+B = E · T          (7)
+
+Присутність людини в геозоні визначається за відстанню між точками, обчисленою за формулою гаверсинусів (8), де φ – широта, λ – довгота, Rз = 6 371 000 м.
+
+d = 2 · Rз · arcsin √( sin²(Δφ/2) + cos φ1 · cos φ2 · sin²(Δλ/2) )          (8)
+
+2.3 Прийняття рішень
+
+Запит POST /api/houses/:id/evaluate отримує момент часу, покази датчиків і, за згодою користувача, координати. Кожне виконане, відхилене чи відкладене правило записується в журнал разом із причиною (BR-7). Послідовність дій показано на рисунку 1.
+
+Рисунок 1 – UML-діаграма діяльності прийняття рішень
+
+2.4 Взаємодія компонентів
+
+Під час створення правила сервер не лише зберігає його, а й одразу повертає виявлені конфлікти, цикли та перевантаження (рис. 2). Перевірити правило без збереження можна запитом POST /api/rules/check.
+
+Рисунок 2 – UML-діаграма взаємодії під час створення правила
+
+2.5 Функції адміністрування
+
+Таблиця 1 – Функції адміністрування та керування даними
+
+Метод і шлях (/api) | Доступ | Призначення
+GET, POST /users | admin | перелік (без паролів) і створення користувачів
+PATCH /users/:id/role, /users/:id/block | admin | зміна ролі, блокування
+DELETE /users/:id | admin | видалення користувача
+GET, PATCH /admin/settings | admin | тариф, періодичність і кількість копій
+GET, POST /admin/backups | admin | перелік і створення резервних копій
+POST /admin/backups/:name/restore | admin | відновлення з копії
+GET /admin/export, POST /admin/import | admin | експорт та імпорт даних і налаштувань
+GET, PUT /admin/certificate | admin | відомості про сертифікат і його заміна
+GET /houses/:id/analysis, /journal | авторизовані | аналіз правил і пояснення рішень
+GET /stats/energy, /stats/conflicts | авторизовані | статистика енергії та конфліктів
+GET, PATCH, DELETE /me; GET /me/export | власник | профіль і права щодо персональних даних
+
+Резервна копія створюється автоматично, коли з часу останньої минуло більше заданої кількості годин (за замовчуванням 24), а також перед кожним відновленням та імпортом, щоб дію можна було скасувати. Зберігається задана кількість останніх копій. Дані записуються у форматі MongoDB Extended JSON, який зберігає типи ObjectId та Date.
+
+Експорт містить будинки, пристрої, правила, події та налаштування, але не містить облікових записів. Імпорт працює у двох режимах: злиття (merge) та заміна (replace). Ім’я файла копії перевіряється за шаблоном, тому звернутися до інших файлів сервера неможливо.
+
+Сертифікат і ключ перевіряються на відповідність один одному. Ключ приймається лише через HTTPS або з локального комп’ютера, а новий сертифікат застосовується без перезапуску сервера. Для локального запуску самопідписаний сертифікат створюється командою npm run cert.
+
+2.6 Локалізація та інтернаціоналізація
+
+– інтерфейс вебсторінки, повідомлення про помилки, аналіз правил і пояснення рішень доступні українською та англійською мовами; мова відповіді визначається заголовком Accept-Language;
+
+– час зберігається в UTC, а розклад правил задається за місцевим часом часового поясу будинку; дати форматуються засобом Intl за правилами мови;
+
+– дані зберігаються в метричній системі, а в поясненнях за вибором користувача показуються в американській (°F, фути);
+
+– тексти зберігаються в UTF-8; список користувачів сортується за правилами мови (collation); обидві мови мають напрям письма зліва направо.
+
+2.7 Захист персональних даних
+
+– реєстрація можлива лише зі згодою на обробку даних, згода на геолокацію надається окремо та може бути відкликана;
+
+– координати користувача використовуються лише для порівняння з геозоною і не зберігаються;
+
+– користувач може переглянути, вивантажити та видалити свої дані; разом з обліковим записом видаляються його правила;
+
+– паролі зберігаються як хеш scrypt із сіллю; експорт не містить облікових записів, а файли копій і ключа доступні лише власнику;
+
+– передбачено захищений канал HTTPS.
+
+2.8 Фрагменти коду бізнес-логіки
+
+Визначення долі активних правил з урахуванням пріоритету та ліміту потужності:
+
+// Визначає долю кожного правила, умова якого виконується в один і той самий момент.
+// Пристрої вмикаються в порядку пріоритету, доки вистачає ліміту потужності будинку
+function resolveActiveRules(activeRules, { devicePower, maxPowerW }) {
+  const winners = new Map();
+  let loadW = 0;
+
+  function decide(rule) {
+    const deviceId = String(rule.deviceId);
+    const winner = winners.get(deviceId);
+    if (winner) return describeLoser(rule, winner);
+    winners.set(deviceId, rule);
+    const powerW = rule.action === RULE_ACTION.on ? devicePower.get(deviceId) || 0 : 0;
+    if (loadW + powerW > maxPowerW) {
+      const params = { requiredW: loadW + powerW, maxPowerW, priority: rule.priority };
+      return { outcome: EVENT_TYPE.postponed, reasonCode: REASON.powerLimit, params };
+    }
+    loadW += powerW;
+    return { outcome: EVENT_TYPE.applied, reasonCode: REASON.highestPriority, params: { priority: rule.priority } };
+  }
+
+  return [...activeRules].sort(compareByPriority).map((rule) => ({ rule, ...decide(rule) }));
+}
+
+Виявлення конфлікту двох правил:
+
+// «Вище a» та «нижче b» для одного датчика можуть виконуватися разом лише коли a < b
+function canSensorsHoldTogether(first, second) {
+  if (first.sensor !== second.sensor || first.operator === second.operator) return true;
+  const [above, below] = first.operator === OPERATOR.above ? [first, second] : [second, first];
+  return above.threshold < below.threshold;
+}
+
+function canHoldTogether(first, second) {
+  if (first?.type !== second?.type) return true;
+  if (first?.type === TRIGGER_TYPE.geofence) return first.event === second.event;
+  if (first?.type === TRIGGER_TYPE.sensor) return canSensorsHoldTogether(first, second);
+  return true;
+}
+
+// Правила суперечать, коли в один час вимагають від одного пристрою різного
+function findConflict(first, second) {
+  const type = String(first.deviceId) === String(second.deviceId) && findConflictType(first, second);
+  if (!type || !canHoldTogether(first.trigger, second.trigger)) return null;
+  const overlaps = intersectIntervals(toWeekIntervals(first), toWeekIntervals(second));
+  if (!overlaps.length) return null;
+  const [winner, loser] = [first, second].sort(compareByPriority);
+  return { type, winner, loser, overlaps };
+}
+
+Пошук циклічних ланцюжків:
+
+// Обхід графа правил у глибину: повернення до правила з поточного шляху означає цикл
+function findCycles(rules) {
+  const enabled = rules.filter((rule) => rule.enabled !== false);
+  const visited = new Set();
+  const path = [];
+  const cycles = [];
+
+  function visit(rule) {
+    const position = path.indexOf(rule);
+    if (position >= 0) cycles.push(path.slice(position));
+    if (position >= 0 || visited.has(rule)) return;
+    path.push(rule);
+    enabled.filter((next) => startsRule(rule, next)).forEach(visit);
+    path.pop();
+    visited.add(rule);
+  }
+
+  enabled.forEach(visit);
+  return cycles;
+}
+
+Прогноз споживання енергії та відстань за формулою гаверсинусів:
+
+// E = Σ(Pᵢ·tᵢ)/1000, враховуються лише правила за часом, бо тривалість інших наперед невідома
+function forecastEnergy(rules, limits) {
+  const timeRules = rules.filter((rule) => (rule.trigger?.type || TRIGGER_TYPE.time) === TRIGGER_TYPE.time);
+  const energyByDevice = new Map();
+  for (const { start, end, decisions } of buildWeekPlan(timeRules, limits)) {
+    const running = decisions.filter(({ rule, outcome }) => outcome === EVENT_TYPE.applied
+      && rule.action === RULE_ACTION.on);
+    for (const { rule } of running) {
+      const deviceId = String(rule.deviceId);
+      const hours = (end - start) / MINUTES_PER_HOUR;
+      const kWh = (limits.devicePower.get(deviceId) || 0) * hours / WATTS_PER_KILOWATT;
+      energyByDevice.set(deviceId, (energyByDevice.get(deviceId) || 0) + kWh);
+    }
+  }
+  return energyByDevice;
+}
+// Відстань між двома точками [довгота, широта] за формулою гаверсинусів
+function distanceMeters([firstLng, firstLat], [secondLng, secondLat]) {
+  const latitudeHalf = Math.sin(toRadians(secondLat - firstLat) / 2);
+  const longitudeHalf = Math.sin(toRadians(secondLng - firstLng) / 2);
+  const haversine = latitudeHalf ** 2
+    + Math.cos(toRadians(firstLat)) * Math.cos(toRadians(secondLat)) * longitudeHalf ** 2;
+  return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(haversine));
+}
+
+2.9 Фрагменти коду адміністрування
+
+Перевірка облікового запису та ролі:
+
+// Роль і стан запису беруться з бази, тому блокування та видалення діють одразу
+function authenticate(db) {
+  async function loadUser(req) {
+    const { id } = readToken(req);
+    const user = await db.collection('users').findOne({ _id: toObjectId(id) });
+    if (!user || user.isBlocked) throw new HttpError(HTTP_STATUS.unauthorized, 'authRequired');
+    const { role, unitSystem, consent } = user;
+    return { id, role, unitSystem, consent };
+  }
+
+  return (req, res, next) => {
+    loadUser(req).then((user) => {
+      req.user = user;
+      next();
+    }).catch(next);
+  };
+}
+
+function authorize(...allowedRoles) {
+  return (req, res, next) => {
+    if (!allowedRoles.includes(req.user.role)) throw new HttpError(HTTP_STATUS.forbidden, 'forbidden');
+    next();
+  };
+}
+
+Створення та відновлення резервної копії:
+
+  async function create() {
+    await fs.mkdir(directory, { recursive: true });
+    const name = `backup-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+    const dump = await createDump(db, BACKUP_COLLECTIONS);
+    // Копія містить хеші паролів, тому доступна лише власнику файла
+    await fs.writeFile(path.join(directory, name), JSON.stringify(dump), { mode: 0o600 });
+    await prune();
+    return name;
+  }
+
+  async function restore(name) {
+    assertFound(BACKUP_NAME.test(name) && (await list()).includes(name));
+    const dump = JSON.parse(await fs.readFile(path.join(directory, name), 'utf8'));
+    return restoreCollections(db, parseDump(dump, BACKUP_COLLECTIONS), IMPORT_MODE.replace);
+  }
+
+Перевірка файла імпорту та запис колекцій:
+
+function parseDump(serialized, allowedNames) {
+  const collections = serialized?.collections;
+  assertValid(serialized?.version === DUMP_VERSION && collections, 'invalidDump');
+  const isKnown = Object.entries(collections)
+    .every(([name, documents]) => allowedNames.includes(name) && Array.isArray(documents));
+  assertValid(isKnown, 'invalidDump');
+  return EJSON.deserialize(collections);
+}
+
+async function writeCollection(collection, documents, mode) {
+  if (mode === IMPORT_MODE.replace) await collection.deleteMany({});
+  for (const document of documents) {
+    await collection.replaceOne({ _id: document._id }, document, { upsert: true });
+  }
+}
+
+async function restoreCollections(db, collections, mode) {
+  const counts = {};
+  for (const [name, documents] of Object.entries(collections)) {
+    await writeCollection(db.collection(name), documents, mode);
+    counts[name] = documents.length;
+  }
+  return counts;
+}
+
+Перевірка та збереження сертифіката:
+
+function isMatchingPair(cert, key) {
+  try {
+    return new X509Certificate(cert).checkPrivateKey(createPrivateKey(key));
+  } catch {
+    return false;
+  }
+}
+  function save({ cert, key } = {}) {
+    assertValid(isMatchingPair(cert, key), 'invalidCertificate');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(certificatePath, cert);
+    fs.writeFileSync(keyPath, key, { mode: 0o600 });
+    return describeCertificate(cert);
+  }
+
+2.10 Правила аналізу та рефакторингу коду
+
+Таблиця 2 – Застосовані прийоми рефакторингу
+
+Ознака в коді | Прийом [4] | Результат
+Маршрути виконують обчислення та роботу з даними | Extract Class, Move Method | шари domain, services, routes
+Ланцюжки умов за типом спрацювання | Replace Conditional with Polymorphism | таблиці функцій TRIGGER_MATCHERS, TRIGGER_CHECKS
+Повторювані перевірки даних | Extract Method | функції assertValid, assertFound
+Дві копії створення користувача | Extract Method, Move Method | services/accounts.js
+Довгий список параметрів | Introduce Parameter Object | об’єкти limits, context, preferences
+Складні умови | Introduce Explaining Variable | змінні isScheduled, isProtected, isRange
+Числа без назви | Replace Magic Number with Symbolic Constant | MS_PER_HOUR, EARTH_RADIUS_M та інші
+
+Назви розкривають призначення та записані в camelCase (константи – UPPER_CASE, файли – kebab-case). Функція має не більше трьох параметрів і 40 рядків, складність не перевищує 8. Коментарі пояснюють лише намір, формули та застереження [1, розділ 4]. Помилки асинхронних обробників передаються до єдиного обробника, а клієнт отримує повідомлення своєю мовою з відповідним кодом HTTP. Для пошуку за ідентифікатором використано Map і Set замість повторного перебору масивів [3].
+
+2.11 Перевірка роботи
+
+Бізнес-логіку та функції адміністрування перевірено 27 модульними тестами (команда npm test): розклад через північ, конфлікти, цикли, пріоритет, ліміт потужності, енергію, часовий пояс, відстань, згоду на обробку даних, формат експорту, сертифікат, одиниці вимірювання та переклад. Статичний аналізатор ESLint (npm run lint) зауважень не видає. Для демонстрації запитів API призначено сценарій npm run demo з десяти кроків: реєстрація та вхід, аналіз правил, перевірка нового правила, прийняття рішень, локалізація, користувачі, резервні копії, експорт та імпорт, сертифікат, персональні дані. Вигляд вебсторінки показано на рисунках 3–5.
+
+Рисунок 3 – Правила та перевірка їх узгодженості на вебсторінці
+
+Рисунок 4 – Повідомлення про конфлікт під час додавання правила
+
+Рисунок 5 – Англійська версія вебсторінки
+
+3 ВИСНОВКИ
+
+Розроблено бізнес-логіку узгодження автоматизацій: виявлення конфліктів і циклів, визначення пріоритетів, контроль ліміту потужності, прийняття рішень із поясненнями та прогноз енергоспоживання. Реалізовано адміністрування користувачів і налаштувань, резервне копіювання, експорт та імпорт, керування сертифікатом, захист персональних даних і дві мови. Серверна частина готова до підключення IoT-клієнта в лабораторній роботі № 4.
+
+СПИСОК ВИКОРИСТАНИХ ДЖЕРЕЛ
+
+1. Мартін Р. Чистий код: створення і рефакторинг за допомогою AGILE. – Фабула, 2019. – 416 с.
+
+2. Cwalina K., Abrams B. Framework Design Guidelines: Conventions, Idioms, and Patterns for Reusable .NET Libraries. – Addison-Wesley Professional, 2009. – 436 p.
+
+3. McConnell S. Code Complete. – Microsoft Press, 2004. – 952 p.
+
+4. Fowler M. Refactoring: Improving the Design of Existing Code. – Addison-Wesley Professional, 1999. – 464 p.
+
+5. Regulation (EU) 2016/679 (General Data Protection Regulation). – Official Journal of the European Union. – L 119, 04.05.2016.
+
+ДОДАТОК А
+
+Відеозапис
+
+Посилання: https://youtu.be/zv_I4Xj2RiY
+
+Хронологічний опис:
+
+0:00 – Вступ
+
+0:15 – Що нового порівняно з лабораторною роботою № 2
+
+0:35 – UML-діаграма діяльності прийняття рішень
+
+0:53 – UML-діаграма взаємодії під час створення правила
+
+1:05 – Будова коду та прийоми рефакторингу
+
+1:21 – Математика розкладу
+
+1:36 – Пошук конфліктів правил
+
+1:54 – Пошук циклічних ланцюжків
+
+2:09 – Пріоритет правил і ліміт потужності
+
+2:40 – Прогноз енергії та геозона
+
+3:00 – Функції адміністрування в коді
+
+3:39 – Модульні тести
+
+3:51 – Статичний аналіз коду
+
+4:06 – Запуск сервера (HTTP і HTTPS)
+
+4:25 – Реєстрація зі згодою та вхід
+
+4:44 – Аналіз узгодженості правил
+
+5:14 – Перевірка нового правила: цикл і клас «безпека»
+
+5:43 – Прийняття рішень
+
+6:08 – Локалізація, одиниці виміру та статистика
+
+6:32 – Керування користувачами
+
+6:52 – Налаштування, резервні копії та відновлення
+
+7:16 – Експорт та імпорт даних
+
+7:30 – Сертифікат і права доступу
+
+7:40 – Захист персональних даних
+
+7:57 – Вебсторінка: конфлікт під час додавання правила
+
+8:27 – Англійська версія інтерфейсу та висновок
+
+ДОДАТОК Б
+
+GitHub репозиторій
+
+https://github.com/NureVlasenkoAlina/ark-pzpi-24-4-vlasenko-alina
