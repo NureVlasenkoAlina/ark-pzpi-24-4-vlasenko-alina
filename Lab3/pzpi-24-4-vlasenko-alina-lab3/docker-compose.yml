@@ -1,0 +1,18 @@
+services:
+  mongo:
+    image: mongo:7
+    ports: ["127.0.0.1:27017:27017"]
+    volumes:
+      - mongo-data:/data/db
+  app:
+    build: .
+    ports: ["127.0.0.1:3000:3000", "127.0.0.1:3443:3443"]
+    volumes:
+      - ./certs:/app/certs
+      - ./backups:/app/backups
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+    depends_on: [mongo]
+    restart: on-failure
+volumes:
+  mongo-data:
