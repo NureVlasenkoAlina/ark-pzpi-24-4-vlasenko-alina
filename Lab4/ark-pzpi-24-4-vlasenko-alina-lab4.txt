@@ -34,6 +34,8 @@
 
 2 ОПИС ВИКОНАНОЇ РОБОТИ
 
+Відеозапис демонстрації роботи наведено в додатку А, посилання на репозиторій GitHub з повним програмним кодом – в додатку Б, фрагменти програмного коду – в додатку В.
+
 2.1 Інженерні рішення
 
 IoT-клієнт – це контролер навчального будинку, написаний на Node.js. Цільова платформа – Raspberry Pi; датчики та виконавчі пристрої емулюються, тому фізична плата для перевірки не потрібна. Контролер реалізує вимоги MF-18 – MF-22: отримує узгоджені правила через MQTT, емулює датчики та пристрої, виконує правила без зв’язку з сервером, обчислює спожиту енергію, надсилає події, налаштовується, перезапускається та скидається. Функції клієнта показано на рисунку 1.
@@ -150,215 +152,25 @@ outsideTemperatureC | −40 – 45 °C | ні | вулична температ�
 
 2.8 Фрагменти коду бізнес-логіки
 
-Медіанний фільтр показів датчиків:
+Медіанний фільтр показів датчиків (додаток В, лістинг В.1).
 
-const HALF = 2;
+Гістерезис і термостат (додаток В, лістинг В.2).
 
-function median(values) {
-  const sorted = [...values].sort((first, second) => first - second);
-  // Два центральні елементи: за непарної кількості це той самий елемент
-  const lower = sorted[Math.floor((sorted.length - 1) / HALF)];
-  const upper = sorted[Math.ceil((sorted.length - 1) / HALF)];
-  return (lower + upper) / HALF;
-}
+Облік енергії та модель кімнати (додаток В, лістинг В.3).
 
-// Ковзне вікно: результат – медіана останніх windowSize вимірювань
-function createMedianFilter(windowSize) {
-  const samples = [];
-  return (value) => {
-    samples.push(value);
-    if (samples.length > windowSize) samples.shift();
-    return median(samples);
-  };
-}
+План станів пристроїв за прийнятими рішеннями (додаток В, лістинг В.4).
 
-Гістерезис і термостат:
+Крок керування (додаток В, лістинг В.5).
 
-// Для вже активного правила поріг відсувається, тому вимкнути його складніше, ніж утримати
-function relaxThreshold(rule, hysteresisC) {
-  if (!isTemperatureTrigger(rule.trigger)) return rule;
-  const { trigger } = rule;
-  const shift = trigger.operator === OPERATOR.above ? -hysteresisC : hysteresisC;
-  return { ...rule, trigger: { ...trigger, threshold: trigger.threshold + shift } };
-}
-
-function selectActiveRules(rules, { context, previouslyActive, hysteresisC }) {
-  return rules.filter((rule) => {
-    const checked = previouslyActive.has(rule._id) ? relaxThreshold(rule, hysteresisC) : rule;
-    return isRuleActive(checked, context);
-  });
-}
-
-// Термостат: нагрів вмикається нижче «ціль − h» і вимикається вище «ціль + h»
-function shouldHeat({ temperature, target, hysteresisC, isHeating }) {
-  if (temperature <= target - hysteresisC) return true;
-  if (temperature >= target + hysteresisC) return false;
-  return isHeating;
-}
-
-Облік енергії та модель кімнати:
-
-const WATTS_PER_KILOWATT = 1000;
-
-const energyKWh = (powerW, durationMs) => (powerW * durationMs) / MS_PER_HOUR / WATTS_PER_KILOWATT;
-
-const costUah = (kWh, tariffUahPerKWh) => kWh * tariffUahPerKWh;
-const equilibriumTemperature = ({ outsideC, isHeating }, heaterGainC) => outsideC + (isHeating ? heaterGainC : 0);
-
-// T(t + Δt) = T∞ + (T(t) − T∞) · e^(−Δt / τ)
-function nextTemperature(currentC, { equilibriumC, elapsedMs, timeConstantMs }) {
-  return equilibriumC + (currentC - equilibriumC) * Math.exp(-elapsedMs / timeConstantMs);
-}
-
-// Обернена формула: t = τ · ln((T∞ − T) / (T∞ − Tціль)). Повертає undefined, якщо ціль недосяжна
-function timeToReach(targetC, { currentC, equilibriumC, timeConstantMs }) {
-  if (currentC >= targetC) return 0;
-  if (targetC >= equilibriumC) return undefined;
-  return timeConstantMs * Math.log((equilibriumC - currentC) / (equilibriumC - targetC));
-}
-
-План станів пристроїв за прийнятими рішеннями:
-
-function decideRules(snapshot, { context, previouslyActive, hysteresisC }) {
-  const active = selectActiveRules(snapshot.rules, { context, previouslyActive, hysteresisC });
-  return resolveActiveRules(active, createLimits(snapshot.house, snapshot.devices));
-}
-
-// Обігрівач із цільовою температурою гріє лише тоді, коли це потрібно
-function isPowered(device, rule, { temperature, hysteresisC, wasPowered }) {
-  const isThermostat = device.type === DEVICE_TYPE.heater && rule.targetValue !== undefined;
-  if (!isThermostat) return true;
-  return shouldHeat({ temperature, target: rule.targetValue, hysteresisC, isHeating: wasPowered });
-}
-
-// Стан кожного пристрою: увімкнений чи ні, чи споживає зараз енергію та за яким правилом
-function planDevices(devices, decisions, conditions) {
-  const applied = new Map(decisions
-    .filter(({ outcome }) => outcome === EVENT_TYPE.applied)
-    .map(({ rule }) => [rule.deviceId, rule]));
-  return new Map(devices.map((device) => {
-    const rule = applied.get(device._id);
-    const isOn = rule?.action === RULE_ACTION.on;
-    const wasPowered = conditions.poweredIds.has(device._id);
-    const powered = isOn && isPowered(device, rule, { ...conditions, wasPowered });
-    return [device._id, { isOn, isPowered: powered, ruleId: rule?._id }];
-  }));
-}
-
-Крок керування:
-
-    step({ outsideTemperatureC, filterWindow, hysteresisC }) {
-      const at = clock.now();
-      room.advanceTo(at, outsideTemperatureC);
-      const context = readContext(at, { timeZone: snapshot.house.timezone, filterWindow });
-      readings = context.sensors;
-      const previouslyActive = tracker.activeRuleIds();
-      const decisions = decideRules(snapshot, { context, previouslyActive, hysteresisC });
-      const conditions = { temperature: readings.temperature, hysteresisC, poweredIds: actuators.poweredIds() };
-      const changes = actuators.apply(planDevices(snapshot.devices, decisions, conditions));
-      return { at, changes, ...tracker.update(decisions, at) };
-    },
-
-Черга подій для роботи без зв’язку:
-
-    // Подія видаляється лише після того, як брокер підтвердив її отримання
-    async drain(send) {
-      if (isDraining) return;
-      isDraining = true;
-      try {
-        while (items.length) {
-          const [next] = items;
-          await send(next);
-          save(items.filter((item) => item !== next));
-        }
-      } finally {
-        isDraining = false;
-      }
-    },
+Черга подій для роботи без зв’язку (додаток В, лістинг В.6).
 
 2.9 Фрагменти коду налаштувань
 
-Правила перевірки налаштувань, спільні для консолі та сервера:
+Правила перевірки налаштувань, спільні для консолі та сервера (додаток В, лістинг В.7).
 
-// remote: false – параметр змінюється лише на самому пристрої
-const SETTING_RULES = {
-  houseId: { parse: String, isValid: (value) => /^[a-f0-9]{24}$/i.test(value), remote: false },
-  brokerUrl: { parse: String, isValid: (value) => /^mqtts?:\/\/\S+$/.test(value), remote: false },
-  language: { parse: String, isValid: oneOf(LANGUAGES), remote: true },
-  unitSystem: { parse: String, isValid: oneOf(Object.values(UNIT_SYSTEM)), remote: true },
-  hysteresisC: { parse: Number, isValid: between(0, 5), remote: true },
-  // Непарне вікно: медіана є одним із виміряних значень
-  filterWindow: { parse: Number, isValid: (value) => between(1, 15)(value) && value % 2 === 1, remote: true },
-  tickSeconds: { parse: Number, isValid: between(1, 60), remote: true },
-  reportSeconds: { parse: Number, isValid: between(5, 3600), remote: true },
-  timeScale: { parse: Number, isValid: between(1, 600), remote: false },
-  outsideTemperatureC: { parse: Number, isValid: between(-40, 45), remote: false }
-};
+Зберігання та скидання налаштувань (додаток В, лістинг В.8).
 
-class SettingError extends Error {
-  constructor(key) {
-    super(`Invalid setting: ${key}`);
-    this.name = 'SettingError';
-    this.key = key;
-  }
-}
-
-function parseSetting(key, rawValue) {
-  const rule = Object.hasOwn(SETTING_RULES, key) ? SETTING_RULES[key] : undefined;
-  if (!rule) throw new SettingError(key);
-  const value = rule.parse(rawValue);
-  if (!rule.isValid(value)) throw new SettingError(key);
-  return value;
-}
-
-Зберігання та скидання налаштувань:
-
-function createSettings(store, defaults) {
-  let changes = keepValid(store.read({}));
-  return {
-    get: () => ({ ...defaults, ...changes }),
-    // Або змінюються всі передані параметри, або жоден
-    update(newValues) {
-      changes = { ...changes, ...parseSettings(newValues) };
-      store.write(changes);
-    },
-    reload() {
-      changes = keepValid(store.read({}));
-    },
-    reset() {
-      changes = {};
-      store.remove();
-    }
-  };
-}
-
-Перезапуск, скидання та застосування налаштувань:
-
-    async restart() {
-      await stop();
-      settings.reload();
-      start();
-      view.showNotice('restarted');
-    },
-    // Повернення до заводського стану: видаляються налаштування, правила та черга
-    async reset() {
-      await stop();
-      settings.reset();
-      stores.rules.remove();
-      stores.outbox.clear();
-      start();
-      view.showNotice('reset');
-    }
-  };
-}
-    async configure(changes) {
-      settings.update(changes);
-      view.showNotice('configured', { keys: Object.keys(changes).join(', ') });
-      if (Object.keys(changes).some((key) => RECONNECT_SETTINGS.includes(key))) return controller.restart();
-      clock.setScale(settings.get().timeScale);
-      loop.schedule();
-      return telemetry.report();
-    },
+Перезапуск, скидання та застосування налаштувань (додаток В, лістинг В.9).
 
 2.10 Правила аналізу та рефакторингу коду
 
@@ -454,3 +266,215 @@ function createSettings(store, defaults) {
 GitHub репозиторій
 
 https://github.com/NureVlasenkoAlina/ark-pzpi-24-4-vlasenko-alina
+
+ДОДАТОК В
+
+Програмний код
+
+Лістинг В.1 – Медіанний фільтр показів датчиків
+
+  1  const HALF = 2;
+  2  
+  3  function median(values) {
+  4    const sorted = [...values].sort((first, second) => first - second);
+  5    // Два центральні елементи: за непарної кількості це той самий елемент
+  6    const lower = sorted[Math.floor((sorted.length - 1) / HALF)];
+  7    const upper = sorted[Math.ceil((sorted.length - 1) / HALF)];
+  8    return (lower + upper) / HALF;
+  9  }
+ 10  
+ 11  // Ковзне вікно: результат – медіана останніх windowSize вимірювань
+ 12  function createMedianFilter(windowSize) {
+ 13    const samples = [];
+ 14    return (value) => {
+ 15      samples.push(value);
+ 16      if (samples.length > windowSize) samples.shift();
+ 17      return median(samples);
+ 18    };
+ 19  }
+
+Лістинг В.2 – Гістерезис і термостат
+
+  1  // Для вже активного правила поріг відсувається, тому вимкнути його складніше, ніж утримати
+  2  function relaxThreshold(rule, hysteresisC) {
+  3    if (!isTemperatureTrigger(rule.trigger)) return rule;
+  4    const { trigger } = rule;
+  5    const shift = trigger.operator === OPERATOR.above ? -hysteresisC : hysteresisC;
+  6    return { ...rule, trigger: { ...trigger, threshold: trigger.threshold + shift } };
+  7  }
+  8  
+  9  function selectActiveRules(rules, { context, previouslyActive, hysteresisC }) {
+ 10    return rules.filter((rule) => {
+ 11      const checked = previouslyActive.has(rule._id) ? relaxThreshold(rule, hysteresisC) : rule;
+ 12      return isRuleActive(checked, context);
+ 13    });
+ 14  }
+ 15  
+ 16  // Термостат: нагрів вмикається нижче «ціль − h» і вимикається вище «ціль + h»
+ 17  function shouldHeat({ temperature, target, hysteresisC, isHeating }) {
+ 18    if (temperature <= target - hysteresisC) return true;
+ 19    if (temperature >= target + hysteresisC) return false;
+ 20    return isHeating;
+ 21  }
+
+Лістинг В.3 – Облік енергії та модель кімнати
+
+  1  const WATTS_PER_KILOWATT = 1000;
+  2  
+  3  const energyKWh = (powerW, durationMs) => (powerW * durationMs) / MS_PER_HOUR / WATTS_PER_KILOWATT;
+  4  
+  5  const costUah = (kWh, tariffUahPerKWh) => kWh * tariffUahPerKWh;
+  6  const equilibriumTemperature = ({ outsideC, isHeating }, heaterGainC) => outsideC + (isHeating ? heaterGainC : 0);
+  7  
+  8  // T(t + Δt) = T∞ + (T(t) − T∞) · e^(−Δt / τ)
+  9  function nextTemperature(currentC, { equilibriumC, elapsedMs, timeConstantMs }) {
+ 10    return equilibriumC + (currentC - equilibriumC) * Math.exp(-elapsedMs / timeConstantMs);
+ 11  }
+ 12  
+ 13  // Обернена формула: t = τ · ln((T∞ − T) / (T∞ − Tціль)). Повертає undefined, якщо ціль недосяжна
+ 14  function timeToReach(targetC, { currentC, equilibriumC, timeConstantMs }) {
+ 15    if (currentC >= targetC) return 0;
+ 16    if (targetC >= equilibriumC) return undefined;
+ 17    return timeConstantMs * Math.log((equilibriumC - currentC) / (equilibriumC - targetC));
+ 18  }
+
+Лістинг В.4 – План станів пристроїв за прийнятими рішеннями
+
+  1  function decideRules(snapshot, { context, previouslyActive, hysteresisC }) {
+  2    const active = selectActiveRules(snapshot.rules, { context, previouslyActive, hysteresisC });
+  3    return resolveActiveRules(active, createLimits(snapshot.house, snapshot.devices));
+  4  }
+  5  
+  6  // Обігрівач із цільовою температурою гріє лише тоді, коли це потрібно
+  7  function isPowered(device, rule, { temperature, hysteresisC, wasPowered }) {
+  8    const isThermostat = device.type === DEVICE_TYPE.heater && rule.targetValue !== undefined;
+  9    if (!isThermostat) return true;
+ 10    return shouldHeat({ temperature, target: rule.targetValue, hysteresisC, isHeating: wasPowered });
+ 11  }
+ 12  
+ 13  // Стан кожного пристрою: увімкнений чи ні, чи споживає зараз енергію та за яким правилом
+ 14  function planDevices(devices, decisions, conditions) {
+ 15    const applied = new Map(decisions
+ 16      .filter(({ outcome }) => outcome === EVENT_TYPE.applied)
+ 17      .map(({ rule }) => [rule.deviceId, rule]));
+ 18    return new Map(devices.map((device) => {
+ 19      const rule = applied.get(device._id);
+ 20      const isOn = rule?.action === RULE_ACTION.on;
+ 21      const wasPowered = conditions.poweredIds.has(device._id);
+ 22      const powered = isOn && isPowered(device, rule, { ...conditions, wasPowered });
+ 23      return [device._id, { isOn, isPowered: powered, ruleId: rule?._id }];
+ 24    }));
+ 25  }
+
+Лістинг В.5 – Крок керування
+
+  1      step({ outsideTemperatureC, filterWindow, hysteresisC }) {
+  2        const at = clock.now();
+  3        room.advanceTo(at, outsideTemperatureC);
+  4        const context = readContext(at, { timeZone: snapshot.house.timezone, filterWindow });
+  5        readings = context.sensors;
+  6        const previouslyActive = tracker.activeRuleIds();
+  7        const decisions = decideRules(snapshot, { context, previouslyActive, hysteresisC });
+  8        const conditions = { temperature: readings.temperature, hysteresisC, poweredIds: actuators.poweredIds() };
+  9        const changes = actuators.apply(planDevices(snapshot.devices, decisions, conditions));
+ 10        return { at, changes, ...tracker.update(decisions, at) };
+ 11      },
+
+Лістинг В.6 – Черга подій для роботи без зв’язку
+
+  1      // Подія видаляється лише після того, як брокер підтвердив її отримання
+  2      async drain(send) {
+  3        if (isDraining) return;
+  4        isDraining = true;
+  5        try {
+  6          while (items.length) {
+  7            const [next] = items;
+  8            await send(next);
+  9            save(items.filter((item) => item !== next));
+ 10          }
+ 11        } finally {
+ 12          isDraining = false;
+ 13        }
+ 14      },
+
+Лістинг В.7 – Правила перевірки налаштувань, спільні для консолі та сервера
+
+  1  // remote: false – параметр змінюється лише на самому пристрої
+  2  const SETTING_RULES = {
+  3    houseId: { parse: String, isValid: (value) => /^[a-f0-9]{24}$/i.test(value), remote: false },
+  4    brokerUrl: { parse: String, isValid: (value) => /^mqtts?:\/\/\S+$/.test(value), remote: false },
+  5    language: { parse: String, isValid: oneOf(LANGUAGES), remote: true },
+  6    unitSystem: { parse: String, isValid: oneOf(Object.values(UNIT_SYSTEM)), remote: true },
+  7    hysteresisC: { parse: Number, isValid: between(0, 5), remote: true },
+  8    // Непарне вікно: медіана є одним із виміряних значень
+  9    filterWindow: { parse: Number, isValid: (value) => between(1, 15)(value) && value % 2 === 1, remote: true },
+ 10    tickSeconds: { parse: Number, isValid: between(1, 60), remote: true },
+ 11    reportSeconds: { parse: Number, isValid: between(5, 3600), remote: true },
+ 12    timeScale: { parse: Number, isValid: between(1, 600), remote: false },
+ 13    outsideTemperatureC: { parse: Number, isValid: between(-40, 45), remote: false }
+ 14  };
+ 15  
+ 16  class SettingError extends Error {
+ 17    constructor(key) {
+ 18      super(`Invalid setting: ${key}`);
+ 19      this.name = 'SettingError';
+ 20      this.key = key;
+ 21    }
+ 22  }
+ 23  
+ 24  function parseSetting(key, rawValue) {
+ 25    const rule = Object.hasOwn(SETTING_RULES, key) ? SETTING_RULES[key] : undefined;
+ 26    if (!rule) throw new SettingError(key);
+ 27    const value = rule.parse(rawValue);
+ 28    if (!rule.isValid(value)) throw new SettingError(key);
+ 29    return value;
+ 30  }
+
+Лістинг В.8 – Зберігання та скидання налаштувань
+
+  1  function createSettings(store, defaults) {
+  2    let changes = keepValid(store.read({}));
+  3    return {
+  4      get: () => ({ ...defaults, ...changes }),
+  5      // Або змінюються всі передані параметри, або жоден
+  6      update(newValues) {
+  7        changes = { ...changes, ...parseSettings(newValues) };
+  8        store.write(changes);
+  9      },
+ 10      reload() {
+ 11        changes = keepValid(store.read({}));
+ 12      },
+ 13      reset() {
+ 14        changes = {};
+ 15        store.remove();
+ 16      }
+ 17    };
+ 18  }
+
+Лістинг В.9 – Перезапуск, скидання та застосування налаштувань
+
+  1      async restart() {
+  2        await stop();
+  3        settings.reload();
+  4        start();
+  5        view.showNotice('restarted');
+  6      },
+  7      // Повернення до заводського стану: видаляються налаштування, правила та черга
+  8      async reset() {
+  9        await stop();
+ 10        settings.reset();
+ 11        stores.rules.remove();
+ 12        stores.outbox.clear();
+ 13        start();
+ 14        view.showNotice('reset');
+ 15      }
+ 16    };
+ 17  }
+ 18      async configure(changes) {
+ 19        settings.update(changes);
+ 20        view.showNotice('configured', { keys: Object.keys(changes).join(', ') });
+ 21        if (Object.keys(changes).some((key) => RECONNECT_SETTINGS.includes(key))) return controller.restart();
+ 22        clock.setScale(settings.get().timeScale);
+ 23        loop.schedule();
+ 24        return telemetry.report();
+ 25      },

@@ -34,6 +34,8 @@
 
 2 ОПИС ВИКОНАНОЇ РОБОТИ
 
+Відеозапис демонстрації роботи наведено в додатку А, посилання на репозиторій GitHub з повним програмним кодом – в додатку Б, фрагменти програмного коду – в додатку В.
+
 2.1 Інженерні рішення щодо розгортання
 
 Систему розгорнуто засобом Docker Compose, як передбачено розділом 4.3 документа Vision & Scope. Кожна частина працює в окремому контейнері, тому на комп’ютері не потрібно окремо встановлювати та налаштовувати базу даних і брокер повідомлень, а склад системи, порти, змінні середовища та порядок запуску описані в одному файлі docker-compose.yml. Схему розгортання показано на рисунку 1.
@@ -110,126 +112,15 @@ MF-23 | вебінтерфейс керування даними та конфл
 
 2.7 Фрагменти коду розгортання
 
-Опис сервера в docker-compose.yml:
+Опис сервера в docker-compose.yml (додаток В, лістинг В.1).
 
-  app:
-    build: .
-    restart: unless-stopped
-    init: true
-    ports: ["127.0.0.1:3000:3000", "127.0.0.1:3443:3443"]
-    environment:
-      MONGO_URL: mongodb://mongo:27017
-      MQTT_URL: mqtt://mosquitto:1883
-      JWT_SECRET: ${JWT_SECRET:-}
-      DEMO_PASSWORD: ${DEMO_PASSWORD:-demo12345}
-    volumes:
-      - certs:/app/certs
-      - backups:/app/backups
-    depends_on:
-      mongo:
-        condition: service_healthy
-      mosquitto:
-        condition: service_started
-    healthcheck:
-      test: ["CMD", "node", "scripts/healthcheck.js"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+Образ застосунку (Dockerfile) (додаток В, лістинг В.2).
 
-Образ застосунку (Dockerfile):
+Перевірка стану сервера (додаток В, лістинг В.3).
 
-FROM node:22-alpine
-ENV NODE_ENV=production
-WORKDIR /app
-# Залежності копіюються окремо, щоб не встановлювати їх після кожної зміни коду
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
-COPY . .
-# Застосунок працює без прав адміністратора та пише лише в ці папки
-RUN mkdir -p certs backups iot-data && chown node:node certs backups iot-data
-USER node
-EXPOSE 3000 3443
-CMD ["node", "src/server.js"]
+Перевірка розгорнутої системи (додаток В, лістинг В.4).
 
-Перевірка стану сервера:
-
-async function isDatabaseAvailable(db) {
-  try {
-    await db.command({ ping: 1 });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function createHealthRouter(db, { iot }) {
-  const router = express.Router();
-  // Без брокера сервер продовжує відповідати на запити, тому статус визначає лише база даних
-  router.get('/', asyncHandler(async (req, res) => {
-    const database = await isDatabaseAvailable(db);
-    res.status(database ? HTTP_STATUS.ok : HTTP_STATUS.serviceUnavailable)
-      .json({ status: database ? HEALTH.ok : HEALTH.unavailable, database, broker: iot.isConnected() });
-  }));
-  return router;
-}
-
-Перевірка розгорнутої системи:
-
-// Кожна перевірка повертає true, якщо відповідна частина системи працює
-const CHECKS = [
-  ['База даних доступна', async () => (await readHealth()).database],
-  ['Брокер MQTT підключений', async () => (await readHealth()).broker],
-  ['Адміністратор може увійти', async () => Boolean(await logIn())],
-  ['Тестові правила завантажені', async () => (await readData('/rules'))?.length > 0],
-  ['Сертифікат HTTPS чинний', async () => (await readData('/admin/certificate'))?.daysLeft > 0],
-  ['IoT-контролер на зв’язку', async () => (await readData(`${HOUSE_PATH}/controller`))?.online === true]
-];
-
-// Помилка запиту означає, що перевірка поки не пройдена
-const passes = (check) => check().catch(() => false);
-
-async function waitFor(check) {
-  for (let attempt = 1; attempt < ATTEMPT_LIMIT; attempt += 1) {
-    if (await passes(check)) return true;
-    await pause(RETRY_DELAY_MS);
-  }
-  return passes(check);
-}
-
-Кроки розгортання:
-
-// Секрет створюється один раз, щоб після перезапуску сервера не доводилося входити знову
-function ensureEnvironmentFile() {
-  if (fs.existsSync(environmentPath)) return;
-  const secret = crypto.randomBytes(SECRET_BYTES).toString('hex');
-  fs.writeFileSync(environmentPath, `JWT_SECRET=${secret}\n`, { mode: 0o600 });
-  console.log('Створено файл .env з ключем для токенів');
-}
-
-function compose(...args) {
-  console.log(`\n> docker compose ${args.join(' ')}`);
-  const { status, error } = spawnSync('docker', ['compose', ...args], { cwd: projectRoot, stdio: 'inherit' });
-  if (error) throw new Error('Docker не знайдено. Встановіть і запустіть Docker Desktop');
-  if (status !== 0) throw new Error(`Команда завершилася з кодом ${status}`);
-}
-
-const inServer = (script) => compose('exec', '-T', 'app', 'node', script);
-const startAll = () => compose('up', '--build', '--detach', '--wait');
-
-function fillDemoData() {
-  inServer('src/seed.js');
-  inServer('scripts/make-cert.js');
-  // Після перезапуску сервер надсилає контролеру нові правила та вмикає HTTPS
-  compose('restart', 'app');
-  startAll();
-}
-
-function deploy({ withSeed }) {
-  ensureEnvironmentFile();
-  startAll();
-  if (withSeed) fillDemoData();
-  inServer('scripts/check.js');
-}
+Кроки розгортання (додаток В, лістинг В.5).
 
 2.8 Правила аналізу та рефакторингу коду
 
@@ -308,3 +199,128 @@ function deploy({ withSeed }) {
 GitHub репозиторій
 
 https://github.com/NureVlasenkoAlina/ark-pzpi-24-4-vlasenko-alina
+
+ДОДАТОК В
+
+Програмний код
+
+Лістинг В.1 – Опис сервера в docker-compose.yml
+
+  1    app:
+  2      build: .
+  3      restart: unless-stopped
+  4      init: true
+  5      ports: ["127.0.0.1:3000:3000", "127.0.0.1:3443:3443"]
+  6      environment:
+  7        MONGO_URL: mongodb://mongo:27017
+  8        MQTT_URL: mqtt://mosquitto:1883
+  9        JWT_SECRET: ${JWT_SECRET:-}
+ 10        DEMO_PASSWORD: ${DEMO_PASSWORD:-demo12345}
+ 11      volumes:
+ 12        - certs:/app/certs
+ 13        - backups:/app/backups
+ 14      depends_on:
+ 15        mongo:
+ 16          condition: service_healthy
+ 17        mosquitto:
+ 18          condition: service_started
+ 19      healthcheck:
+ 20        test: ["CMD", "node", "scripts/healthcheck.js"]
+ 21        interval: 5s
+ 22        timeout: 5s
+ 23        retries: 20
+
+Лістинг В.2 – Образ застосунку (Dockerfile)
+
+  1  FROM node:22-alpine
+  2  ENV NODE_ENV=production
+  3  WORKDIR /app
+  4  # Залежності копіюються окремо, щоб не встановлювати їх після кожної зміни коду
+  5  COPY package.json package-lock.json ./
+  6  RUN npm ci --omit=dev
+  7  COPY . .
+  8  # Застосунок працює без прав адміністратора та пише лише в ці папки
+  9  RUN mkdir -p certs backups iot-data && chown node:node certs backups iot-data
+ 10  USER node
+ 11  EXPOSE 3000 3443
+ 12  CMD ["node", "src/server.js"]
+
+Лістинг В.3 – Перевірка стану сервера
+
+  1  async function isDatabaseAvailable(db) {
+  2    try {
+  3      await db.command({ ping: 1 });
+  4      return true;
+  5    } catch {
+  6      return false;
+  7    }
+  8  }
+  9  
+ 10  function createHealthRouter(db, { iot }) {
+ 11    const router = express.Router();
+ 12    // Без брокера сервер продовжує відповідати на запити, тому статус визначає лише база даних
+ 13    router.get('/', asyncHandler(async (req, res) => {
+ 14      const database = await isDatabaseAvailable(db);
+ 15      res.status(database ? HTTP_STATUS.ok : HTTP_STATUS.serviceUnavailable)
+ 16        .json({ status: database ? HEALTH.ok : HEALTH.unavailable, database, broker: iot.isConnected() });
+ 17    }));
+ 18    return router;
+ 19  }
+
+Лістинг В.4 – Перевірка розгорнутої системи
+
+  1  // Кожна перевірка повертає true, якщо відповідна частина системи працює
+  2  const CHECKS = [
+  3    ['База даних доступна', async () => (await readHealth()).database],
+  4    ['Брокер MQTT підключений', async () => (await readHealth()).broker],
+  5    ['Адміністратор може увійти', async () => Boolean(await logIn())],
+  6    ['Тестові правила завантажені', async () => (await readData('/rules'))?.length > 0],
+  7    ['Сертифікат HTTPS чинний', async () => (await readData('/admin/certificate'))?.daysLeft > 0],
+  8    ['IoT-контролер на зв’язку', async () => (await readData(`${HOUSE_PATH}/controller`))?.online === true]
+  9  ];
+ 10  
+ 11  // Помилка запиту означає, що перевірка поки не пройдена
+ 12  const passes = (check) => check().catch(() => false);
+ 13  
+ 14  async function waitFor(check) {
+ 15    for (let attempt = 1; attempt < ATTEMPT_LIMIT; attempt += 1) {
+ 16      if (await passes(check)) return true;
+ 17      await pause(RETRY_DELAY_MS);
+ 18    }
+ 19    return passes(check);
+ 20  }
+
+Лістинг В.5 – Кроки розгортання
+
+  1  // Секрет створюється один раз, щоб після перезапуску сервера не доводилося входити знову
+  2  function ensureEnvironmentFile() {
+  3    if (fs.existsSync(environmentPath)) return;
+  4    const secret = crypto.randomBytes(SECRET_BYTES).toString('hex');
+  5    fs.writeFileSync(environmentPath, `JWT_SECRET=${secret}\n`, { mode: 0o600 });
+  6    console.log('Створено файл .env з ключем для токенів');
+  7  }
+  8  
+  9  function compose(...args) {
+ 10    console.log(`\n> docker compose ${args.join(' ')}`);
+ 11    const { status, error } = spawnSync('docker', ['compose', ...args], { cwd: projectRoot, stdio: 'inherit' });
+ 12    if (error) throw new Error('Docker не знайдено. Встановіть і запустіть Docker Desktop');
+ 13    if (status !== 0) throw new Error(`Команда завершилася з кодом ${status}`);
+ 14  }
+ 15  
+ 16  const inServer = (script) => compose('exec', '-T', 'app', 'node', script);
+ 17  const startAll = () => compose('up', '--build', '--detach', '--wait');
+ 18  
+ 19  function fillDemoData() {
+ 20    inServer('src/seed.js');
+ 21    inServer('scripts/make-cert.js');
+ 22    // Після перезапуску сервер надсилає контролеру нові правила та вмикає HTTPS
+ 23    compose('restart', 'app');
+ 24    startAll();
+ 25  }
+ 26  
+ 27  function deploy({ withSeed }) {
+ 28    ensureEnvironmentFile();
+ 29    startAll();
+ 30    if (withSeed) fillDemoData();
+ 31    inServer('scripts/check.js');
+ 32  }
